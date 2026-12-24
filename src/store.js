@@ -1,7 +1,8 @@
 "use strict";
 
 const crypto = require("crypto");
-const fs = require("fs/promises");
+const fsp = require("fs").promises;
+const fs = fsp;
 const path = require("path");
 const { HttpError } = require("./errors");
 const { addRange, classifyRange, receivedBytes, isComplete, missingRanges } = require("./ranges");
@@ -33,7 +34,7 @@ async function atomicWrite(file, text) {
   let lastError = null;
   for (let attempt = 0; attempt < 5; attempt += 1) {
     try {
-      await fs.rm(file, { force: true });
+      await removePath(file, { force: true });
       await fs.rename(tmp, file);
       return;
     } catch (error) {
@@ -43,7 +44,7 @@ async function atomicWrite(file, text) {
   }
   try {
     await fs.copyFile(tmp, file);
-    await fs.rm(tmp, { force: true });
+    await removePath(tmp, { force: true });
   } catch (error) {
     if (await pathExists(file)) return;
     const parentGone = error.code === "ENOENT" && !(await pathExists(path.dirname(file)));
@@ -52,6 +53,36 @@ async function atomicWrite(file, text) {
   }
 }
 
+
+// Node 14 没有 fs.promises.rm，用 unlink / rmdir 兼容 force 和 recursive。
+async function removePath(target, options) {
+  const opts = options || {};
+  let stat;
+  try {
+    stat = await fsp.lstat(target);
+  } catch (error) {
+    if (error.code === "ENOENT" && opts.force) return;
+    throw error;
+  }
+  if (stat.isDirectory()) {
+    if (opts.recursive) {
+      const names = await fsp.readdir(target);
+      for (const name of names) await removePath(path.join(target, name), { recursive: true, force: true });
+    }
+    await fsp.rmdir(target);
+    return;
+  }
+  await fsp.unlink(target);
+}
+
+// Node 14 的 crypto 没有 randomUUID。
+function randomUUID() {
+  const bytes = crypto.randomBytes(16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return hex.slice(0, 8) + "-" + hex.slice(8, 12) + "-" + hex.slice(12, 16) + "-" + hex.slice(16, 20) + "-" + hex.slice(20);
+}
 async function pathExists(file) {
   try {
     await fs.stat(file);
@@ -88,8 +119,8 @@ class Store {
     this.maxChunkSize = options.maxChunkSize || 8 * 1024 * 1024;
     this.maxFileSize = options.maxFileSize || 50 * 1024 * 1024 * 1024;
     this.maxTotalSize = options.maxTotalSize || 100 * 1024 * 1024 * 1024;
-    this.ttlMs = options.ttlMs ?? 12 * 60 * 60 * 1000;
-    this.readyTtlMs = options.readyTtlMs ?? 6 * 60 * 60 * 1000;
+    this.ttlMs = options.ttlMs == null ? 12 * 60 * 60 * 1000 : options.ttlMs;
+    this.readyTtlMs = options.readyTtlMs == null ? 6 * 60 * 60 * 1000 : options.readyTtlMs;
     this.lock = createLock();
     this.devices = new Map();
     this.byToken = new Map();
@@ -171,7 +202,7 @@ class Store {
       }
       let id = typeof deviceId === "string" && UUID_RE.test(deviceId) && !this.devices.has(deviceId)
         ? deviceId
-        : crypto.randomUUID();
+        : randomUUID();
       const nextToken = crypto.randomBytes(32).toString("hex");
       const device = {
         id,
@@ -227,7 +258,7 @@ class Store {
     if (input.files.length > 100) throw new HttpError(400, "too_many", "一次最多 100 个文件");
     const batchId = typeof input.batchId === "string" && UUID_RE.test(input.batchId)
       ? input.batchId
-      : crypto.randomUUID();
+      : randomUUID();
     const created = [];
     for (const file of input.files) created.push(await this._createOne(senderId, receiver.id, batchId, file));
     return created.map((item) => this.toDTO(item));
@@ -352,7 +383,7 @@ class Store {
       this.transfers.delete(id);
       await this._deletePayload(id);
       try {
-        await fs.rm(this._transferDir(id), { recursive: true, force: true });
+        await removePath(this._transferDir(id), { recursive: true, force: true });
       } catch (error) {
         // 目录可能已清理
       }
@@ -457,8 +488,28 @@ class Store {
     };
   }
 
+  // Node 14 没有 structuredClone。传输对象是纯数据，按字段深拷贝即可。
   clone(transfer) {
-    return structuredClone(transfer);
+    return {
+      id: transfer.id,
+      batchId: transfer.batchId,
+      senderId: transfer.senderId,
+      receiverId: transfer.receiverId,
+      clientFileId: transfer.clientFileId,
+      name: transfer.name,
+      mime: transfer.mime,
+      lastModified: transfer.lastModified,
+      size: transfer.size,
+      chunkSize: transfer.chunkSize,
+      status: transfer.status,
+      ranges: (transfer.ranges || []).map(function (range) { return [range[0], range[1]]; }),
+      receivedBytes: transfer.receivedBytes,
+      sha256: transfer.sha256,
+      createdAt: transfer.createdAt,
+      updatedAt: transfer.updatedAt,
+      acceptedAt: transfer.acceptedAt,
+      readyAt: transfer.readyAt,
+    };
   }
 
   _must(id) {
@@ -474,17 +525,17 @@ class Store {
     const finalPath = path.join(dir, `${start}-${end}.part`);
     const tmp = path.join(dir, `${start}-${end}.${crypto.randomBytes(4).toString("hex")}.tmp`);
     await fs.writeFile(tmp, buffer);
-    await fs.rm(finalPath, { force: true });
+    await removePath(finalPath, { force: true });
     try {
       await fs.rename(tmp, finalPath);
     } catch (error) {
       await fs.copyFile(tmp, finalPath);
-      await fs.rm(tmp, { force: true });
+      await removePath(tmp, { force: true });
     }
   }
 
   async _removePart(id, start, end) {
-    await fs.rm(path.join(this._transferDir(id), "parts", `${start}-${end}.part`), { force: true });
+    await removePath(path.join(this._transferDir(id), "parts", `${start}-${end}.part`), { force: true });
   }
 
   async _readParts(id) {
@@ -528,7 +579,7 @@ class Store {
           while (position < part.end - part.start) {
             const { bytesRead } = await input.read(buffer, 0, buffer.length, position);
             if (!bytesRead) break;
-            hash.update(buffer.subarray(0, bytesRead));
+            hash.update(buffer.slice(0, bytesRead));
             await handle.write(buffer, 0, bytesRead, cursor);
             cursor += bytesRead;
             position += bytesRead;
@@ -539,20 +590,20 @@ class Store {
       }
     } catch (error) {
       await handle.close();
-      await fs.rm(tmp, { force: true });
+      await removePath(tmp, { force: true });
       throw error;
     }
     await handle.close();
     if (cursor !== transfer.size) {
-      await fs.rm(tmp, { force: true });
+      await removePath(tmp, { force: true });
       throw new Error("合并后的大小和原文件不一致");
     }
-    await fs.rm(blob, { force: true });
+    await removePath(blob, { force: true });
     try {
       await fs.rename(tmp, blob);
     } catch (error) {
       await fs.copyFile(tmp, blob);
-      await fs.rm(tmp, { force: true });
+      await removePath(tmp, { force: true });
     }
     transfer.status = "ready";
     transfer.sha256 = transfer.size === 0 ? EMPTY_SHA256 : hash.digest("hex");
@@ -561,7 +612,7 @@ class Store {
     transfer.readyAt = Date.now();
     transfer.updatedAt = transfer.readyAt;
     await this._persistTransfer(transfer);
-    await fs.rm(path.join(this._transferDir(transfer.id), "parts"), { recursive: true, force: true });
+    await removePath(path.join(this._transferDir(transfer.id), "parts"), { recursive: true, force: true });
   }
 
   async _persistTransfer(transfer) {
@@ -571,9 +622,9 @@ class Store {
   }
 
   async _deletePayload(id) {
-    await fs.rm(this.blobPath(id), { force: true });
-    await fs.rm(`${this.blobPath(id)}.tmp`, { force: true });
-    await fs.rm(path.join(this._transferDir(id), "parts"), { recursive: true, force: true });
+    await removePath(this.blobPath(id), { force: true });
+    await removePath(`${this.blobPath(id)}.tmp`, { force: true });
+    await removePath(path.join(this._transferDir(id), "parts"), { recursive: true, force: true });
   }
 
   // 服务重启后，以磁盘分片为准修复进度；完整文件则直接收尾。
@@ -588,7 +639,7 @@ class Store {
         transfer.ranges = transfer.size === 0 ? [] : [[0, transfer.size]];
         transfer.readyAt = transfer.readyAt || Date.now();
         await this._persistTransfer(transfer);
-        await fs.rm(path.join(this._transferDir(transfer.id), "parts"), { recursive: true, force: true });
+        await removePath(path.join(this._transferDir(transfer.id), "parts"), { recursive: true, force: true });
         return;
       }
     }
@@ -598,7 +649,7 @@ class Store {
     let cursor = 0;
     for (const part of parts) {
       if (part.start < cursor) {
-        await fs.rm(part.path, { force: true });
+        await removePath(part.path, { force: true });
         continue;
       }
       ranges = addRange(ranges, part.start, part.end);
@@ -625,7 +676,7 @@ class Store {
       if (terminal && age > this.ttlMs) {
         await this.lock(transfer.id, async () => {
           this.transfers.delete(transfer.id);
-          await fs.rm(this._transferDir(transfer.id), { recursive: true, force: true });
+          await removePath(this._transferDir(transfer.id), { recursive: true, force: true });
         });
         continue;
       }

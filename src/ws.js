@@ -60,25 +60,25 @@ class FrameParser {
       }
       if (!masked) throw new Error("客户端帧必须掩码");
       if (this.buffer.length < offset + 4 + length) return;
-      const mask = this.buffer.subarray(offset, offset + 4);
-      const payload = Buffer.from(this.buffer.subarray(offset + 4, offset + 4 + length));
+      const mask = this.buffer.slice(offset, offset + 4);
+      const payload = Buffer.from(this.buffer.slice(offset + 4, offset + 4 + length));
       for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4];
-      this.buffer = this.buffer.subarray(offset + 4 + length);
+      this.buffer = this.buffer.slice(offset + 4 + length);
       this._onFrame(fin, opcode, payload);
     }
   }
 
   _onFrame(fin, opcode, payload) {
     if (opcode === 0x8) {
-      this.handlers.onClose?.();
+      if (this.handlers.onClose) this.handlers.onClose();
       return;
     }
     if (opcode === 0x9) {
-      this.handlers.onPing?.(payload);
+      if (this.handlers.onPing) this.handlers.onPing(payload);
       return;
     }
     if (opcode === 0xA) {
-      this.handlers.onPong?.();
+      if (this.handlers.onPong) this.handlers.onPong();
       return;
     }
     if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
@@ -94,7 +94,7 @@ class FrameParser {
       const messageOpcode = this.fragmentOpcode;
       this.fragments = [];
       this.fragmentOpcode = 0;
-      if (messageOpcode === 0x1) this.handlers.onText?.(message.toString("utf8"));
+      if (messageOpcode === 0x1 && this.handlers.onText) this.handlers.onText(message.toString("utf8"));
       return;
     }
     throw new Error("不支持的 WebSocket 帧");

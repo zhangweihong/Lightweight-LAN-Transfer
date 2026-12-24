@@ -98,6 +98,12 @@ npm start
 ```
 > **Windows Users**: You can also double-click `start.bat` in the project root to launch with one click.
 
+To reload a server that is already running:
+```bash
+npm run restart
+```
+This stops the process listening on the current port, then starts it again. Set `PORT` the same way as `npm start` when it is not the default `3780`.
+
 ### 3. Access & Connect
 Once started, the terminal will print access URLs, for example:
 ```text

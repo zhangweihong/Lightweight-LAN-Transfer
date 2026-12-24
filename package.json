@@ -5,7 +5,8 @@
   "description": "轻量级局域网文件传输：极速多文件并发、可靠断点续传、跨平台免安装、iOS 26 空间美学设计。",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test"
+    "test": "node --test",
+    "restart": "node scripts/restart.js"
   },
   "engines": {
     "node": ">=18"
